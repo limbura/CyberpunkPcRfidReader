@@ -164,7 +164,7 @@ class WatchTests(unittest.TestCase):
     A = r.CardData(b'aaaa', b'\0'*15+b'\x01', b'\0\x04', 8)
     B = r.CardData(b'bbbb', b'\0'*15+b'\x02', b'\0\x04', 8)
 
-    def events(self, sequence):
+    def events(self, sequence, **kwargs):
         stop = threading.Event()
         sequence = iter(sequence)
         def read(**kwargs):
@@ -177,7 +177,7 @@ class WatchTests(unittest.TestCase):
                 raise item
             return item
         with patch.object(r, 'read_card', side_effect=read):
-            return list(r.watch_cards(stop=stop, interval=0.00001))
+            return list(r.watch_cards(stop=stop, interval=0.00001, **kwargs))
 
     def absent(self):
         return r.NoCardError('absent', stage='poll')
@@ -207,6 +207,52 @@ class WatchTests(unittest.TestCase):
         ev = self.events([self.A, self.absent(), err, self.absent(), self.A])
         self.assertEqual(len(ev), 2)
         self.assertIsInstance(ev[1], r.CardError)
+
+    def test_read_attempts_default_and_explicit_one_report_first(self):
+        for error_type in (r.CardReadError, r.AuthenticationError):
+            for kwargs in ({}, {"read_attempts": 1}):
+                with self.subTest(error_type=error_type, kwargs=kwargs):
+                    first = error_type('first', stage='read', status=1)
+                    second = error_type('second', stage='read', status=1)
+                    ev = self.events([first, second], **kwargs)
+                    self.assertEqual(len(ev), 1)
+                    self.assertIs(ev[0].error, first)
+
+    def test_read_attempts_combines_both_error_types_and_deduplicates(self):
+        first = r.CardReadError('partial', stage='read', status=1)
+        second = r.AuthenticationError('auth', stage='authenticate', status=2)
+        third = r.CardReadError('third', stage='read', status=1)
+        fourth = r.CardReadError('fourth', stage='read', status=1)
+        ev = self.events([first, second, third, fourth], read_attempts=3)
+        self.assertEqual(len(ev), 1)
+        self.assertIs(ev[0].error, third)
+
+    def test_read_attempts_resets_on_success_or_absence(self):
+        err = r.CardReadError('partial', stage='read')
+        for reset in (self.A, self.absent()):
+            with self.subTest(reset=reset):
+                ev = self.events([err, err, reset, err, err], read_attempts=3)
+                self.assertFalse(any(isinstance(e, r.CardError) for e in ev))
+
+    def test_read_attempts_does_not_delay_other_errors_and_resets_counter(self):
+        err = r.CardReadError('partial', stage='read')
+        timeout = r.ReaderTimeoutError('timeout', stage='read')
+        ev = self.events([err, err, timeout, err, err, timeout], read_attempts=3)
+        self.assertEqual([e.error for e in ev], [timeout, timeout])
+
+    def test_filtered_read_errors_do_not_count_as_card_removal(self):
+        err = r.AuthenticationError('auth', stage='authenticate')
+        ev = self.events([self.A, self.absent(), err, self.absent(), self.A],
+                         read_attempts=3)
+        self.assertEqual(len(ev), 1)
+        self.assertIsInstance(ev[0], r.CardPresented)
+
+    def test_invalid_read_attempts_does_not_touch_reader(self):
+        for invalid in (0, -1, 1.5, True, "2", None):
+            with self.subTest(invalid=invalid), patch.object(r, 'read_card') as read:
+                with self.assertRaisesRegex(ValueError, 'read_attempts'):
+                    list(r.watch_cards(read_attempts=invalid))
+                read.assert_not_called()
 
     def test_stopped_watch_does_not_touch_reader(self):
         stop = threading.Event()

@@ -1227,7 +1227,8 @@ def watch_cards(*, stop: threading.Event | None = None,
                 interval: float = 0.25, removal_checks: int = 2,
                 path: bytes | None = None, timeout_ms: int = 2500,
                 feedback: bool | None = None, sound: bool = True,
-                report_state: bool = False, auto_feedback: bool = True) -> Iterator[CardPresented | CardError | CardState]:
+                report_state: bool = False, auto_feedback: bool = True,
+                read_attempts: int = 1) -> Iterator[CardPresented | CardError | CardState]:
     """Блокирующий генератор CardPresented / CardError; см. README.
 
     Событие карты — только после успешного чтения. Повторы одного UID подавляются
@@ -1242,12 +1243,18 @@ def watch_cards(*, stop: threading.Event | None = None,
     report_state=True добавляет CardState на каждом опросе.
     removal_checks задаёт подавление повторных событий этого генератора;
     библиотечное состояние прикладывания использует два подтверждения снятия.
+    read_attempts — число последовательных CardReadError/AuthenticationError
+    (общий счётчик) до первого CardError; 1 сохраняет прежнее поведение.
+    Успешное чтение, NoCardError или другая ошибка сбрасывают счётчик.
+    После достижения порога действует обычное подавление одинаковых ошибок.
     """
     import math
     if not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval <= 0:
         raise ValueError("interval должен быть положительным конечным числом секунд")
     if type(removal_checks) is not int or removal_checks < 1:
         raise ValueError("removal_checks должен быть целым числом >= 1")
+    if type(read_attempts) is not int or read_attempts < 1:
+        raise ValueError("read_attempts должен быть целым числом >= 1")
     if type(timeout_ms) is not int or not 1 <= timeout_ms <= 60000:
         raise ValueError("timeout_ms должен быть целым числом от 1 до 60000")
     if path is not None and (not isinstance(path, bytes) or not path):
@@ -1263,6 +1270,7 @@ def watch_cards(*, stop: threading.Event | None = None,
     last_uid = None
     absent = 0
     last_error = None
+    consecutive_read_errors = 0
     enabled = auto_feedback if feedback is None else feedback
 
     while not stop.is_set():
@@ -1275,6 +1283,7 @@ def watch_cards(*, stop: threading.Event | None = None,
         except NoCardError:
             absent += 1
             last_error = None
+            consecutive_read_errors = 0
             if absent >= removal_checks:
                 last_uid = None
             if report_state:
@@ -1282,7 +1291,15 @@ def watch_cards(*, stop: threading.Event | None = None,
         except RFIDError as error:
             absent = 0
             signature = (error.code, error.stage, error.status)
-            if signature != last_error:
+            if isinstance(error, (CardReadError, AuthenticationError)):
+                consecutive_read_errors += 1
+            else:
+                consecutive_read_errors = 0
+            if 0 < consecutive_read_errors < read_attempts:
+                # A suppressed read error must not suppress a later, different
+                # error or mark this signature as already reported.
+                last_error = None
+            elif signature != last_error:
                 last_error = signature
                 yield CardError(error)
             # USB/ошибки поиска не доказывают наличие рабочего канала управления.
@@ -1290,6 +1307,7 @@ def watch_cards(*, stop: threading.Event | None = None,
         else:
             absent = 0
             last_error = None
+            consecutive_read_errors = 0
             is_new = card.uid != last_uid
             if report_state:
                 yield CardState(True, is_new)
