@@ -1,34 +1,52 @@
-"""Постоянно ждет карту и по прикладыванию читает ее. Остановка: Ctrl+C."""
+"""Пример фонового опроса карт через watch_cards(). Остановка: Ctrl+C."""
 import argparse
 import logging
 import sys
 from pathlib import Path
+from threading import Event, Thread
+
 # Добавляем основную папку проекта в пути поиска модулей.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from wcopy_reader import watch_cards, CardPresented, CardState, RFIDError, set_led, beep
+from wcopy_reader import watch_cards, CardPresented, CardError, close_readers
 
-# Все решения об индикации находятся здесь, в приложении.
-# Не отключайте эти команды, если нужна штатная индикация при опросе.
-# На проверенной прошивке red/green/off не задают цвет напрямую, но вызовы
-# после каждого опроса позволяют работать автоматическому цвету и писку.
-USE_LED = True
-IDLE_LED = "red"
-PRESENT_LED = "green"
-EXTRA_BEEP = False  # проверенный пользователем режим с одним штатным писком
+
+def reader_loop(stop, *, sound=True, auto_feedback=True):
+    log = logging.getLogger('watch')
+    try:
+        # Индикацией управляет сама библиотека.
+        for event in watch_cards(
+            stop=stop,
+            interval=0.1,
+            read_attempts=3,
+            sound=sound,
+            auto_feedback=auto_feedback,
+        ):
+            if isinstance(event, CardPresented):
+                card_id = event.number
+                # Здесь передать card_id приложению.
+                log.info('Новая карта: UID=%s, число=%s', event.uid.hex(' ').upper(), card_id)
+            elif isinstance(event, CardError):
+                error = event.error
+                log.error('Ошибка: %s; этап=%s; %s', error.code, error.stage, error)
+    finally:
+        if not close_readers():
+            log.warning('Не удалось полностью освободить считыватель.')
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Чтение карт со светом и звуком считывателя")
+    parser = argparse.ArgumentParser(description="Фоновое чтение карт с автоматической индикацией")
     parser.add_argument('--debug', action='store_true')
     parser.add_argument('--log-file', metavar='PATH', help='Записать подробный UTF-8 журнал прямо в файл')
-    parser.add_argument('--no-beep', action='store_true', help='Отключить только нашу команду писка, сохранив LED')
-    parser.add_argument('--beep', action='store_true', help='Дополнительная команда писка при новом чтении')
-    parser.add_argument('--no-feedback', action='store_true', help='Не отправлять команды индикации; штатные LED/звук при опросе могут перестать работать')
+    sound_options = parser.add_mutually_exclusive_group()
+    sound_options.add_argument('--no-beep', dest='sound', action='store_false',
+                               help='Отключить дополнительный автоматический писк Cyb; звуки прошивки сохраняются')
+    sound_options.add_argument('--beep', dest='sound', action='store_true',
+                               help='Включить дополнительный автоматический писк Cyb (по умолчанию)')
+    parser.set_defaults(sound=True)
+    parser.add_argument('--no-feedback', action='store_true',
+                        help='Отключить автоматическую индикацию библиотеки; звуки прошивки могут сохраняться')
     args = parser.parse_args()
-    if args.beep and args.no_beep:
-        parser.error('--beep и --no-beep нельзя использовать вместе')
-    led_enabled = USE_LED and not args.no_feedback
-    sound_enabled = (EXTRA_BEEP or args.beep) and not args.no_beep and not args.no_feedback
+
     console = logging.StreamHandler(sys.stdout)
     console.setLevel(logging.DEBUG if args.debug else logging.INFO)
     handlers = [console]
@@ -39,33 +57,27 @@ def main():
     logging.basicConfig(level=logging.DEBUG if args.debug or args.log_file else logging.INFO,
                         handlers=handlers, format='%(asctime)s.%(msecs)03d %(levelname)s:%(name)s:%(message)s',
                         datefmt='%H:%M:%S', force=True)
+
     log = logging.getLogger('watch')
     log.info('Закройте nfcPro. Прикладывайте карты. Остановка: Ctrl+C.')
-    log.info('Режим: LED=%s, дополнительный писк=%s', led_enabled, sound_enabled)
+    log.info('Режим: auto_feedback=%s, дополнительный писк Cyb=%s',
+             not args.no_feedback, args.sound and not args.no_feedback)
+
+    stop = Event()
+    reader_thread = Thread(target=reader_loop, args=(stop,),
+                           kwargs={'sound': args.sound, 'auto_feedback': not args.no_feedback})
+    reader_thread.start()
     try:
-        for event in watch_cards(report_state=True):
-            if isinstance(event, CardState):
-                # Повторяем LED на каждом опросе, как в проверенной версии:
-                # команды чтения/настройки поля могут изменять индикацию.
-                actions = []
-                if sound_enabled and event.is_new:
-                    actions.append(beep)
-                if led_enabled:
-                    actions.append(lambda: set_led(PRESENT_LED if event.present else IDLE_LED))
-                try:
-                    for action in actions:
-                        action()
-                except RFIDError as error:
-                    log.warning('Индикация отключена до перезапуска: %s; %s', error.code, error)
-                    led_enabled = sound_enabled = False
-            elif isinstance(event, CardPresented):
-                log.info('Новая карта: UID=%s, число=%s', event.uid.hex(' ').upper(), event.number)
-            else:
-                error = event.error
-                log.error('Ошибка: %s; этап=%s; %s', error.code, error.stage, error)
+        # Здесь выполняется основная программа. В консольном примере
+        # просто ждём Ctrl+C или завершения рабочего потока.
+        while reader_thread.is_alive():
+            stop.wait(0.2)
     except KeyboardInterrupt:
-        log.info('Наблюдение остановлено.')
+        log.info('Остановка наблюдения...')
     finally:
+        stop.set()
+        reader_thread.join()
+        log.info('Наблюдение остановлено.')
         logging.shutdown()
 
 
